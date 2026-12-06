@@ -36,7 +36,13 @@ Metrics are aggregated per instrument and attribute set: counters and up-down co
 
 Resource: `service.name`, `service.version` (`:service-version`), `host.name`, `process.pid`, `process.runtime.*`, `telemetry.sdk.*`, then `OTEL_RESOURCE_ATTRIBUTES`, then `:resource-attributes` (plist or alist). `:service-name` / `OTEL_SERVICE_NAME` win for `service.name`.
 
-Logs (`telemetry-backend-otlp/logs`): same resource; trace/span ids from fields, `log-protocol:*log-context*`, else the current telemetry span; a failed post is counted (`otlp-log-failed-exports`), never signalled.
+Logs (`telemetry-backend-otlp/logs`, 0.4.0): same resource; trace/span ids from fields, `log-protocol:*log-context*`, else the current telemetry span.
+
+- `backend-log` encodes the record on the caller's thread and queues it; a worker posts batches to `/v1/logs` (same queue/worker as spans).
+- `:export-interval` (1 s, `OTEL_BLRP_SCHEDULE_DELAY` ms), `:max-batch` (512, `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`), `:max-queue` (2048, `OTEL_BLRP_MAX_QUEUE_SIZE`), `:http-backend`.
+- Full queue: record dropped and counted (`otlp-log-dropped-records`). Failed posts: `otlp-log-failed-exports`, `otlp-log-last-error`, `:on-error`; never signalled.
+- `flush-telemetry` / `shutdown-otlp-telemetry` work on the log backend too.
+- Old per-call POST on the caller's thread: `:export-interval nil :max-batch 1`.
 
 Tests use an injected `request-fn` and a loopback receiver (Hunchentoot on 127.0.0.1, client http-backend-async × libuv).
 
