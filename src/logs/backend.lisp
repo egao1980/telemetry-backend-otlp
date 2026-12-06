@@ -2,7 +2,9 @@
   (:use #:cl #:telemetry-protocol #:telemetry-backend-otlp)
   (:export #:otlp-log-backend
            #:make-otlp-log-backend
-           #:encode-otlp-logs))
+           #:encode-otlp-logs
+           #:otlp-log-failed-exports
+           #:otlp-log-last-error))
 
 (in-package #:telemetry-backend-otlp/logs)
 
@@ -12,25 +14,39 @@
    (headers :initarg :headers :accessor otlp-log-headers :initform nil)
    (service-name :initarg :service-name :accessor otlp-log-service-name
                  :initform "unknown_service")
-   (request-fn :initarg :request-fn :accessor otlp-log-request-fn :initform nil)))
+   (resource-attributes :initarg :resource-attributes
+                        :accessor otlp-log-resource-attributes :initform nil)
+   (request-fn :initarg :request-fn :accessor otlp-log-request-fn :initform nil)
+   (on-error :initarg :on-error :accessor otlp-log-on-error
+             :initform #'report-export-error)
+   (lock :initform (bt:make-lock "otlp logs") :reader %log-lock)
+   (failed-exports :initform 0 :accessor otlp-log-failed-exports)
+   (last-error :initform nil :accessor otlp-log-last-error)))
 
-(defun make-otlp-log-backend (&key endpoint headers service-name request-fn)
-  (make-instance 'otlp-log-backend
-                 :endpoint (telemetry-backend-otlp::%logs-url
-                            (or endpoint
-                                (telemetry-backend-otlp::%env
-                                 "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-                                (telemetry-backend-otlp::%env
-                                 "OTEL_EXPORTER_OTLP_ENDPOINT")
-                                +default-otlp-endpoint+))
-                 :headers (or headers
-                              (telemetry-backend-otlp::%parse-headers
-                               (telemetry-backend-otlp::%env
-                                "OTEL_EXPORTER_OTLP_HEADERS")))
-                 :service-name (or service-name
-                                   (telemetry-backend-otlp::%env "OTEL_SERVICE_NAME")
-                                   "unknown_service")
-                 :request-fn request-fn))
+(defun make-otlp-log-backend (&key endpoint headers service-name service-version
+                                resource-attributes request-fn
+                                (on-error #'report-export-error))
+  (let ((resource (compute-resource-attributes
+                   :service-name service-name
+                   :service-version service-version
+                   :resource-attributes resource-attributes)))
+    (make-instance 'otlp-log-backend
+                   :endpoint (telemetry-backend-otlp::%logs-url
+                              (or endpoint
+                                  (telemetry-backend-otlp::%env
+                                   "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+                                  (telemetry-backend-otlp::%env
+                                   "OTEL_EXPORTER_OTLP_ENDPOINT")
+                                  +default-otlp-endpoint+))
+                   :headers (or headers
+                                (telemetry-backend-otlp::%parse-headers
+                                 (telemetry-backend-otlp::%env
+                                  "OTEL_EXPORTER_OTLP_HEADERS")))
+                   :service-name (telemetry-backend-otlp::%getf-string
+                                  resource "service.name")
+                   :resource-attributes resource
+                   :request-fn request-fn
+                   :on-error on-error)))
 
 (defun %plist-get (plist key)
   (or (getf plist key)
@@ -39,8 +55,14 @@
               return v)))
 
 (defun %context-id (fields key)
+  "KEY from FIELDS, then *LOG-CONTEXT*, then the current telemetry span."
   (or (%plist-get fields key)
-      (%plist-get log-protocol:*log-context* key)))
+      (%plist-get log-protocol:*log-context* key)
+      (let ((span *current-span*))
+        (and span
+             (ecase key
+               (:trace-id (telemetry-span-trace-id span))
+               (:span-id (telemetry-span-id span)))))))
 
 (defun %severity-number (level)
   (ecase level
@@ -77,7 +99,9 @@
    "resourceLogs"
    (vector
     (telemetry-backend-otlp::%ht
-     "resource" (telemetry-backend-otlp::%resource-ht (otlp-log-service-name backend))
+     "resource" (telemetry-backend-otlp::%resource-ht
+                 (or (otlp-log-resource-attributes backend)
+                     (otlp-log-service-name backend)))
      "scopeLogs"
      (vector
       (telemetry-backend-otlp::%ht
@@ -90,22 +114,22 @@
 
 (defmethod log-protocol:backend-log ((backend otlp-log-backend) level logger-name
                                      message &key fields layout format)
+  "POST one record. A failed export is counted and passed to ON-ERROR; it
+never reaches the logging call."
   (declare (ignore layout format))
-  (let* ((fn (or (otlp-log-request-fn backend)
-                 #'telemetry-backend-otlp::%http-request))
-         (payload (%logs-payload backend level logger-name message (or fields '())))
-         (content (stack-json:encode payload))
-         (headers (append '(("content-type" . "application/json")
-                            ("accept" . "application/json"))
-                          (otlp-log-headers backend))))
-    (multiple-value-bind (status body)
-        (funcall fn :post (otlp-log-endpoint backend)
-                 :headers headers
-                 :content content)
-      (unless (<= 200 status 299)
-        (error 'telemetry-error
-               :message (format nil "OTLP logs export HTTP ~a~@[: ~a~]"
-                                status
-                                (and body (plusp (length body))
-                                     (subseq body 0 (min 200 (length body)))))))))
+  (let ((e (post-otlp-json
+            (or (otlp-log-request-fn backend)
+                #'telemetry-backend-otlp::%http-request)
+            (otlp-log-endpoint backend)
+            (append '(("content-type" . "application/json")
+                      ("accept" . "application/json"))
+                    (otlp-log-headers backend))
+            (%logs-payload backend level logger-name message (or fields '()))
+            "logs")))
+    (when e
+      (bt:with-lock-held ((%log-lock backend))
+        (incf (otlp-log-failed-exports backend))
+        (setf (otlp-log-last-error backend) e))
+      (let ((fn (otlp-log-on-error backend)))
+        (when fn (funcall fn e)))))
   backend)

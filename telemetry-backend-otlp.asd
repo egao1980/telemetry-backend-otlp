@@ -1,9 +1,10 @@
 (defsystem "telemetry-backend-otlp"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "OTLP/HTTP JSON exporter for telemetry-protocol (traces + metrics)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ("telemetry-protocol" "http-protocol" "json-protocol" "json-backend-jzon" "babel")
+  :depends-on ("telemetry-protocol" "http-protocol" "json-protocol" "json-backend-jzon" "babel"
+               "bordeaux-threads" "quri")
   :properties (:cl-repo (:ci (:with ("dissect" "log-protocol"))))
   :serial t
   :pathname "src"
@@ -12,21 +13,26 @@
   :in-order-to ((test-op (test-op "telemetry-backend-otlp/tests"))))
 
 (defsystem "telemetry-backend-otlp/logs"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "OTLP/HTTP JSON log-protocol backend"
   :author "egao1980"
   :license "MIT"
-  :depends-on ("telemetry-backend-otlp" "log-protocol")
+  :depends-on ("telemetry-backend-otlp" "log-protocol" "bordeaux-threads")
   :pathname "src/logs"
   :components ((:file "backend")))
 
 (defsystem "telemetry-backend-otlp/tests"
-  :depends-on ("telemetry-backend-otlp" "telemetry-backend-otlp/logs" "rove")
+  :depends-on ("telemetry-backend-otlp" "telemetry-backend-otlp/logs" "rove"
+               "bordeaux-threads" "usocket"
+               "http-server-protocol" "http-server-backend-hunchentoot"
+               "http-backend-async" "event-backend-libuv")
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "backend-test")
-               (:file "logs-test"))
+               (:file "logs-test")
+               (:file "exporter-test")
+               (:file "live-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
