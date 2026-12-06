@@ -4,7 +4,7 @@
 
 (defun %span-key (s)
   "The span's \"seq\" attribute (unique per test span), else its span id.
-Span ids are not used to spot duplicates: see telemetry-protocol id issue."
+Kept independent of span-id generation."
   (let ((a (find "seq" (gethash "attributes" s)
                  :key (lambda (x) (gethash "key" x)) :test #'equal)))
     (if a

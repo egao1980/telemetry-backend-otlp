@@ -130,7 +130,7 @@ OTEL_SERVICE_NAME, SERVICE-NAME / SERVICE-VERSION."
 
 ;;; Backend.
 
-(defclass otlp-telemetry-backend (telemetry-backend)
+(defclass otlp-batch-exporter ()
   ((endpoint :initarg :endpoint :accessor otlp-endpoint
              :initform +default-otlp-endpoint+)
    (headers :initarg :headers :accessor otlp-headers :initform nil)
@@ -146,13 +146,10 @@ OTEL_SERVICE_NAME, SERVICE-NAME / SERVICE-VERSION."
 the *HTTP-BACKEND* seen when the worker starts.")
    (max-batch :initarg :max-batch :accessor otlp-max-batch :initform 64)
    (max-queue :initarg :max-queue :accessor otlp-max-queue :initform 2048)
-   (max-series :initarg :max-series :accessor otlp-max-series :initform 2000)
    (export-interval :initarg :export-interval :accessor otlp-export-interval
                     :initform 5
                     :documentation "Seconds between worker exports; NIL = no
 worker (full batches export on the caller's thread, still without signalling).")
-   (temporality :initarg :temporality :accessor otlp-temporality
-                :initform :cumulative)
    (on-error :initarg :on-error :accessor otlp-on-error
              :initform #'report-export-error)
    ;; State below is guarded by LOCK.
@@ -165,15 +162,25 @@ waits for an export in flight. Taken before LOCK, never after.")
          :reader %wake)
    (worker :initform nil :accessor %worker)
    (stopped :initform nil :accessor %stopped)
-   (pending :initform nil :accessor otlp-pending-spans)
+   (pending :initform nil :accessor %pending)
    (pending-count :initform 0 :accessor %pending-count)
+   (dropped :initform 0 :accessor %dropped)
+   (failed-exports :initform 0 :accessor otlp-failed-exports)
+   (last-error :initform nil :accessor otlp-last-error))
+  (:documentation "Bounded queue + worker thread + failure counters shared by
+the span/metric exporter and the log exporter. Subclasses define %DRAIN and
+%EXPORT-BATCH."))
+
+(defclass otlp-telemetry-backend (otlp-batch-exporter telemetry-backend)
+  ((pending :accessor otlp-pending-spans)
+   (dropped :accessor otlp-dropped-spans)
+   (max-series :initarg :max-series :accessor otlp-max-series :initform 2000)
+   (temporality :initarg :temporality :accessor otlp-temporality
+                :initform :cumulative)
    (series :initform (make-hash-table :test 'equal) :reader %series-table)
    (series-order :initform (make-array 8 :adjustable t :fill-pointer 0)
                  :reader %series-order)
-   (dropped-spans :initform 0 :accessor otlp-dropped-spans)
-   (dropped-points :initform 0 :accessor otlp-dropped-points)
-   (failed-exports :initform 0 :accessor otlp-failed-exports)
-   (last-error :initform nil :accessor otlp-last-error)))
+   (dropped-points :initform 0 :accessor otlp-dropped-points)))
 
 (define-condition otlp-export-error (telemetry-error)
   ((signal-name :initarg :signal-name :reader otlp-export-error-signal
@@ -241,8 +248,9 @@ transport condition (CAUSE).")
                    :on-error on-error)))
 
 (defun shutdown-otlp-telemetry (backend)
-  "Stop BACKEND's worker and export what is buffered. Later spans and
-metrics export on the caller's thread at MAX-BATCH or FLUSH-TELEMETRY."
+  "Stop BACKEND's worker (span/metric or log exporter) and export what is
+buffered. Later data exports on the caller's thread at MAX-BATCH or
+FLUSH-TELEMETRY."
   (let ((worker (bt:with-lock-held ((%lock backend))
                   (setf (%stopped backend) t)
                   (bt:condition-notify (%wake backend))
@@ -328,7 +336,7 @@ replaces is shut down (pending data exported)."
 or a service-name string."
   (%ht "attributes"
        (%attrs (cond
-                 ((typep source 'otlp-telemetry-backend)
+                 ((typep source 'otlp-batch-exporter)
                   (otlp-resource-attributes source))
                  ((stringp source) (list "service.name" source))
                  (t source)))))
@@ -614,18 +622,24 @@ the transport signalled). Never signals: telemetry must not break the caller."
 
 ;;; Buffers and worker.
 
-(defun %drain (backend)
-  "→ (values spans metric-hts), taking them out of BACKEND. Caller holds the lock."
+(defgeneric %drain (backend)
+  (:documentation "Take everything queued out of BACKEND → one batch object
+for %EXPORT-BATCH. Caller holds the lock."))
+
+(defgeneric %export-batch (backend batch)
+  (:documentation "Export BATCH (from %DRAIN). → first failure or NIL."))
+
+(defmethod %drain ((backend otlp-telemetry-backend))
   (let ((spans (nreverse (otlp-pending-spans backend))))
     (setf (otlp-pending-spans backend) nil
           (%pending-count backend) 0)
-    (values spans (%collect-metrics backend))))
+    (cons spans (%collect-metrics backend))))
 
-(defun %export-drained (backend spans metric-hts)
-  "→ first failure or NIL."
-  (let ((e1 (and spans (%export-traces backend spans)))
-        (e2 (and metric-hts (%export-metrics backend metric-hts))))
-    (or e1 e2)))
+(defmethod %export-batch ((backend otlp-telemetry-backend) batch)
+  (destructuring-bind (spans . metric-hts) batch
+    (let ((e1 (and spans (%export-traces backend spans)))
+          (e2 (and metric-hts (%export-metrics backend metric-hts))))
+      (or e1 e2))))
 
 (defun %worker-loop (backend http-backend)
   (let ((http-protocol:*http-backend* http-backend)
@@ -639,11 +653,10 @@ the transport signalled). Never signals: telemetry must not break the caller."
           (bt:condition-wait (%wake backend) (%lock backend)
                              :timeout (max 0.01 (otlp-export-interval backend)))))
       (let ((stop (bt:with-recursive-lock-held ((%export-lock backend))
-                    (multiple-value-bind (spans metric-hts stop)
+                    (multiple-value-bind (batch stop)
                         (bt:with-lock-held ((%lock backend))
-                          (multiple-value-bind (s m) (%drain backend)
-                            (values s m (%stopped backend))))
-                      (%export-drained backend spans metric-hts)
+                          (values (%drain backend) (%stopped backend)))
+                      (%export-batch backend batch)
                       stop))))
         (when stop (return))))))
 
@@ -668,21 +681,26 @@ the transport signalled). Never signals: telemetry must not break the caller."
         nil
         (flush-telemetry backend))))
 
+(defun %enqueue (backend item)
+  "Queue ITEM (dropped and counted past MAX-QUEUE); wake or export when a
+batch is full. Never signals."
+  (let ((full-p
+          (bt:with-lock-held ((%lock backend))
+            (cond
+              ((>= (%pending-count backend) (otlp-max-queue backend))
+               (incf (%dropped backend))
+               nil)
+              (t
+               (push item (%pending backend))
+               (%ensure-worker backend)
+               (>= (incf (%pending-count backend)) (otlp-max-batch backend)))))))
+    (%after-enqueue backend full-p)))
+
 (defmethod end-span :after ((backend otlp-telemetry-backend) span
                             &key status attributes)
   (declare (ignore status attributes))
   (when (and span (telemetry-span-ended-p span))
-    (let ((full-p
-            (bt:with-lock-held ((%lock backend))
-              (cond
-                ((>= (%pending-count backend) (otlp-max-queue backend))
-                 (incf (otlp-dropped-spans backend))
-                 nil)
-                (t
-                 (push span (otlp-pending-spans backend))
-                 (%ensure-worker backend)
-                 (>= (incf (%pending-count backend)) (otlp-max-batch backend)))))))
-      (%after-enqueue backend full-p))))
+    (%enqueue backend span)))
 
 (defmethod record-instrument ((backend otlp-telemetry-backend) instrument value
                               &key attributes)
@@ -716,14 +734,13 @@ the transport signalled). Never signals: telemetry must not break the caller."
          :boundaries (and (histogram-p instrument)
                           (histogram-boundaries instrument))))))
 
-(defmethod flush-telemetry ((backend otlp-telemetry-backend) &key errorp)
-  "Export buffered spans and metrics now, on this thread. Failures are
-counted and passed to ON-ERROR; with ERRORP the first one is also signalled."
+(defmethod flush-telemetry ((backend otlp-batch-exporter) &key errorp)
+  "Export everything buffered now, on this thread. Failures are counted and
+passed to ON-ERROR; with ERRORP the first one is also signalled."
   (let ((e (bt:with-recursive-lock-held ((%export-lock backend))
-             (multiple-value-bind (spans metric-hts)
-                 (bt:with-lock-held ((%lock backend))
-                   (%drain backend))
-               (%export-drained backend spans metric-hts)))))
+             (let ((batch (bt:with-lock-held ((%lock backend))
+                            (%drain backend))))
+               (%export-batch backend batch)))))
     (when (and e errorp)
       (error e)))
   backend)

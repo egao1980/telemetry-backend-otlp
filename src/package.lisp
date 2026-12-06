@@ -3,6 +3,7 @@
   (:nicknames #:stack-telemetry-otlp)
   (:export
    #:otlp-telemetry-backend
+   #:otlp-batch-exporter
    #:make-otlp-telemetry-backend
    #:use-otlp-telemetry
    #:shutdown-otlp-telemetry

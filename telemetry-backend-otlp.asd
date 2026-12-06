@@ -1,9 +1,10 @@
 (defsystem "telemetry-backend-otlp"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "OTLP/HTTP JSON exporter for telemetry-protocol (traces + metrics)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ("telemetry-protocol" "http-protocol" "json-protocol" "json-backend-jzon" "babel"
+  :depends-on ((:version "telemetry-protocol" "0.3.2")
+               (:version "http-protocol" "0.5.2") "json-protocol" "json-backend-jzon" "babel"
                "bordeaux-threads" "quri")
   :properties (:cl-repo (:ci (:with ("dissect" "log-protocol"))))
   :serial t
@@ -13,7 +14,7 @@
   :in-order-to ((test-op (test-op "telemetry-backend-otlp/tests"))))
 
 (defsystem "telemetry-backend-otlp/logs"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "OTLP/HTTP JSON log-protocol backend"
   :author "egao1980"
   :license "MIT"
