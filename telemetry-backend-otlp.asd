@@ -1,7 +1,7 @@
 (defsystem "telemetry-backend-otlp"
   :version "0.4.0"
   :description "OTLP/HTTP JSON exporter for telemetry-protocol (traces + metrics)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "telemetry-protocol" "0.3.2")
                (:version "http-protocol" "0.5.2") "json-protocol" "json-backend-jzon" "babel"
@@ -16,7 +16,7 @@
 (defsystem "telemetry-backend-otlp/logs"
   :version "0.4.0"
   :description "OTLP/HTTP JSON log-protocol backend"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("telemetry-backend-otlp" "log-protocol" "bordeaux-threads")
   :pathname "src/logs"
