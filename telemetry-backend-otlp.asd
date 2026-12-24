@@ -23,7 +23,8 @@
   :components ((:file "backend")))
 
 (defsystem "telemetry-backend-otlp/tests"
-  :depends-on ("telemetry-backend-otlp" "telemetry-backend-otlp/logs" "rove"
+  :depends-on ("telemetry-backend-otlp" "telemetry-backend-otlp/logs" (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2")
                "bordeaux-threads" "usocket"
                "http-server-protocol" "http-server-backend-hunchentoot"
                "http-backend-async" "event-backend-libuv")
