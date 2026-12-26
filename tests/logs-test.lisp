@@ -58,6 +58,23 @@
     (ok (= 1 (telemetry-backend-otlp/logs:otlp-log-failed-exports lb)))
     (ok (typep seen 'telemetry-backend-otlp:otlp-export-error))))
 
+(defclass refusing-http-backend (http-protocol:http-backend)
+  ((sent :initform 0 :accessor sent)))
+
+(defmethod http-protocol:send ((backend refusing-http-backend) client request &key)
+  (declare (ignore client request))
+  (incf (sent backend))
+  (error 'http-protocol:http-connection-error :message "refused"))
+
+(deftest otlp-logs-failed-export-is-not-the-next-record
+  (let* ((http-protocol:*http-backend* (make-instance 'refusing-http-backend))
+         (lb (telemetry-backend-otlp/logs:make-otlp-log-backend
+              :on-error #'identity :export-interval nil))
+         (log-protocol:*log-backend* lb))
+    (log-protocol:log-error "boom")
+    (loop repeat 3 do (stack-telemetry:flush-telemetry lb))
+    (ok (= 1 (sent http-protocol:*http-backend*)))))
+
 (deftest otlp-logs-resource-attributes
   (let* ((box (list nil))
          (lb (telemetry-backend-otlp/logs:make-otlp-log-backend
