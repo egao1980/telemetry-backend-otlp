@@ -1,10 +1,10 @@
 (defsystem "telemetry-backend-otlp"
-  :version "0.4.1"
+  :version "0.4.2"
   :description "OTLP/HTTP JSON exporter for telemetry-protocol (traces + metrics)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "telemetry-protocol" "0.3.2")
-               (:version "http-protocol" "0.5.2") (:version "json-protocol" "0.22.0") "babel"
+               (:version "http-protocol" "0.15.0") (:version "json-protocol" "0.22.0") "babel"
                "bordeaux-threads" "quri")
   :properties (:cl-repo (:ci (:with ("dissect" "log-protocol"))))
   :serial t
@@ -14,7 +14,7 @@
   :in-order-to ((test-op (test-op "telemetry-backend-otlp/tests"))))
 
 (defsystem "telemetry-backend-otlp/logs"
-  :version "0.4.0"
+  :version "0.4.2"
   :description "OTLP/HTTP JSON log-protocol backend"
   :author "Nikolai Matiushev"
   :license "MIT"

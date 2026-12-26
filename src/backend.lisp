@@ -576,9 +576,11 @@ Delta series reset. Caller holds the lock."
 the transport signalled). Never signals: telemetry must not break the caller."
   (handler-case
       (multiple-value-bind (status body)
-          (let ((*telemetry-backend* (make-noop-telemetry-backend)))
+          (let ((*telemetry-backend* (make-noop-telemetry-backend))
+                ;; nor a log line: with the OTLP log backend it is the next export
+                (http-protocol:*http-telemetry* nil))
             (funcall request-fn :post url :headers headers
-                                          :content (stack-json:encode payload)))
+                                :content (stack-json:encode payload)))
         (unless (and (integerp status) (<= 200 status 299))
           (make-condition 'otlp-export-error
                           :signal-name what :status status
